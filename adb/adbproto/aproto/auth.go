@@ -4,8 +4,10 @@ import (
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -64,6 +66,10 @@ func GenerateKey(random io.Reader) (*rsa.PrivateKey, error) {
 //
 // https://cs.android.com/android/platform/superproject/main/+/main:packages/modules/adb/crypto/x509_generator.cpp;l=34-122;drc=61197364367c9e404c7da6900658f1b16c42d0da
 func GenerateCertificate(pkey crypto.Signer) ([]byte, error) {
+	ski, err := subjectKeyID(pkey.Public())
+	if err != nil {
+		return nil, err
+	}
 	cert := &x509.Certificate{
 		Version: 2,
 
@@ -81,7 +87,23 @@ func GenerateCertificate(pkey crypto.Signer) ([]byte, error) {
 		IsCA:                  true,
 
 		KeyUsage:     x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
-		SubjectKeyId: []byte("hash"),
+		SubjectKeyId: ski,
 	}
 	return x509.CreateCertificate(rand.Reader, cert, cert, pkey.Public(), pkey)
+}
+
+func subjectKeyID(pub crypto.PublicKey) ([]byte, error) {
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil, err
+	}
+	var spki struct {
+		Algorithm pkix.AlgorithmIdentifier
+		PublicKey asn1.BitString
+	}
+	if _, err := asn1.Unmarshal(der, &spki); err != nil {
+		return nil, err
+	}
+	sum := sha1.Sum(spki.PublicKey.RightAlign())
+	return sum[:], nil
 }
