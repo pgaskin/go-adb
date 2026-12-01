@@ -128,9 +128,9 @@ type Session struct {
 	conn *Conn
 	cfg  SessionConfig
 
-	// set once by Serve before the loop starts (only read afterwards)
-	trace   *SessionTrace
-	dialCtx context.Context
+	// set by Serve before the loop starts
+	trace   atomic.Pointer[SessionTrace]
+	dialCtx context.Context // only used by the loop
 
 	// connection lifecycle
 	stateMu       sync.Mutex
@@ -179,8 +179,8 @@ func (s *Session) Err() error {
 	return s.kickErr
 }
 
-// SetConnected marks the connection as negotiated, allowing A_OPEN packets to
-// be processed. It is idempotent and safe to call concurrently.
+// SetConnected marks the connection as negotiated. It is idempotent and safe to
+// call concurrently.
 func (s *Session) SetConnected() {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -191,9 +191,9 @@ func (s *Session) SetConnected() {
 	}
 }
 
-// SetAuthenticated marks the peer as authenticated, allowing A_OKAY/A_CLSE/
-// A_WRTE packets to be processed and unblocking DialADB. It is idempotent and
-// safe to call concurrently.
+// SetAuthenticated marks the peer as authenticated, allowing A_OPEN/A_OKAY/
+// A_CLSE/A_WRTE packets to be processed (A_OPEN also requires SetConnected) and
+// unblocking DialADB. It is idempotent and safe to call concurrently.
 func (s *Session) SetAuthenticated() {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -241,8 +241,8 @@ func (s *Session) ProtocolVersion() uint32 { return s.conn.ProtocolVersion() }
 // Write sends a packet, splitting the data if required. It holds the write lock
 // and is safe to call concurrently.
 func (s *Session) Write(cmd Command, arg0, arg1 uint32, data []byte) error {
-	if s.trace != nil && s.trace.PacketSent != nil {
-		s.trace.PacketSent(cmd, arg0, arg1, data)
+	if trace := s.trace.Load(); trace != nil && trace.PacketSent != nil {
+		trace.PacketSent(cmd, arg0, arg1, data)
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -304,15 +304,16 @@ func isClosed(ch <-chan struct{}) bool {
 // It must be called at most once. If the loop needs to kick the connection, it
 // returns. The caller should call kick in a deferred call.
 func (s *Session) Serve(ctx context.Context, handshake func(msg Message, data []byte)) {
-	s.trace = sessionTrace(ctx)
+	trace := sessionTrace(ctx)
+	s.trace.Store(trace)
 	s.dialCtx = ctx
 	for {
 		msg, data, ok := s.conn.Read()
 		if !ok {
 			return
 		}
-		if s.trace != nil && s.trace.PacketReceived != nil {
-			s.trace.PacketReceived(Packet{Message: msg, Payload: data})
+		if trace != nil && trace.PacketReceived != nil {
+			trace.PacketReceived(Packet{Message: msg, Payload: data})
 		}
 		switch msg.Command {
 		case A_CNXN, A_AUTH, A_STLS:
@@ -325,6 +326,9 @@ func (s *Session) Serve(ctx context.Context, handshake func(msg Message, data []
 		case A_OPEN:
 			if !isClosed(s.connected) {
 				goto ignore // not connected yet
+			}
+			if !isClosed(s.authenticated) {
+				goto ignore // not authenticated yet (like adbd, which requires the transport to be online)
 			}
 			if msg.Arg0 == 0 {
 				goto ignore
@@ -359,14 +363,14 @@ func (s *Session) Serve(ctx context.Context, handshake func(msg Message, data []
 			s.handleWrite(msg, data)
 
 		default:
-			if s.trace != nil && s.trace.PacketUnknown != nil {
-				s.trace.PacketUnknown(Packet{Message: msg, Payload: data})
+			if trace != nil && trace.PacketUnknown != nil {
+				trace.PacketUnknown(Packet{Message: msg, Payload: data})
 			}
 		}
 		continue
 	ignore:
-		if s.trace != nil && s.trace.PacketIgnored != nil {
-			s.trace.PacketIgnored(Packet{Message: msg, Payload: data})
+		if trace != nil && trace.PacketIgnored != nil {
+			trace.PacketIgnored(Packet{Message: msg, Payload: data})
 		}
 	}
 }
@@ -401,13 +405,17 @@ func (s *Session) DialADB(ctx context.Context, svc string) (net.Conn, error) {
 		return nil, fmt.Errorf("send open: %w", err)
 	}
 
-	var pair *SocketPair
+	var (
+		pair *SocketPair
+		done bool // whether we have the result (pair is nil if it was rejected)
+	)
 	select {
 	case <-ctx.Done():
 	case pair = <-ch:
+		done = true
 	case <-s.kicked:
 	}
-	if pair == nil && !remove() {
+	if !done && !remove() {
 		// the read loop connected or rejected the stream while we were giving
 		// up, so consume the result (this won't block since the result is sent
 		// while holding the lock which remove also takes)
@@ -429,7 +437,7 @@ func (s *Session) DialADB(ctx context.Context, svc string) (net.Conn, error) {
 }
 
 func (s *Session) handleOpen(msg Message, data []byte) {
-	trace := s.trace
+	trace := s.trace.Load()
 
 	for len(data) > 0 && data[len(data)-1] == 0 {
 		data = data[:len(data)-1]
@@ -499,7 +507,15 @@ func (s *Session) handleOpen(msg Message, data []byte) {
 				trace.LocalServiceDelayedAck(local, remote, ls.DelayedAck, rs.DelayedAck)
 			}
 		}
-		unregister := s.registerSocket(ls, rs, lss)
+		unregister, ok := s.registerSocket(ls, rs, lss)
+		if !ok {
+			// the connection was kicked while we were opening the service
+			lss.Close()
+			if trace != nil && trace.LocalServiceClose != nil {
+				trace.LocalServiceClose(local, remote)
+			}
+			return
+		}
 
 		if ls.DelayedAck != 0 {
 			s.Write(A_OKAY, local, remote, binary.LittleEndian.AppendUint32(nil, ls.DelayedAck))
@@ -526,7 +542,7 @@ func (s *Session) handleOpen(msg Message, data []byte) {
 }
 
 func (s *Session) handleOkay(msg Message, data []byte) {
-	trace := s.trace
+	trace := s.trace.Load()
 
 	pair := s.findSocket(msg.Arg1, 0)
 	if pair == nil {
@@ -553,7 +569,7 @@ func (s *Session) handleOkay(msg Message, data []byte) {
 }
 
 func (s *Session) handleClose(msg Message, data []byte) {
-	trace := s.trace
+	trace := s.trace.Load()
 
 	pair := s.findSocket(msg.Arg1, msg.Arg0)
 	if pair == nil {
@@ -572,7 +588,7 @@ func (s *Session) handleClose(msg Message, data []byte) {
 }
 
 func (s *Session) handleWrite(msg Message, data []byte) {
-	trace := s.trace
+	trace := s.trace.Load()
 
 	pair := s.findSocket(msg.Arg1, msg.Arg0)
 	if pair == nil {
@@ -653,6 +669,13 @@ func (s *Session) connectPendingStream(local, remote, delayedAck uint32) bool {
 	}
 	delete(s.pendingStreams, local)
 
+	// if the connection was kicked, CloseStreams may have already run, so
+	// don't connect it (DialADB will return the kick error)
+	if isClosed(s.kicked) {
+		pending.ch <- nil
+		return true
+	}
+
 	ls := pending.ls
 	ls.Remote = remote
 
@@ -688,10 +711,19 @@ func (s *Session) rejectPendingStream(local uint32) bool {
 	return true
 }
 
-func (s *Session) registerSocket(ls *LocalSocket, rs *RemoteSocket, lss io.ReadWriteCloser) (unregister func()) {
+// registerSocket registers a stream so packets are routed to it and it is
+// closed when the connection is kicked. If the connection has already been
+// kicked, it returns false, and the caller must close the stream itself.
+func (s *Session) registerSocket(ls *LocalSocket, rs *RemoteSocket, lss io.ReadWriteCloser) (unregister func(), ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.registerSocketLocked(ls, rs, lss)
+
+	// Kick marks the connection as kicked before CloseStreams takes the lock,
+	// so if it isn't kicked yet, CloseStreams will see the stream
+	if isClosed(s.kicked) {
+		return nil, false
+	}
+	return s.registerSocketLocked(ls, rs, lss), true
 }
 
 func (s *Session) registerSocketLocked(ls *LocalSocket, rs *RemoteSocket, lss io.ReadWriteCloser) (unregister func()) {

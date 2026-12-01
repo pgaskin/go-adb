@@ -611,14 +611,17 @@ func (t *Transport) serve(ctx context.Context) {
 					return
 				}
 			case authenticator == nil:
+				// note: the A_CNXN must be sent first since marking it as
+				// authenticated lets DialADB send A_OPEN packets, which the
+				// client ignores until then
+				if err := t.sess.Write(aproto.A_CNXN, t.sess.ProtocolVersion(), t.sess.MaxPayloadSize(), []byte(t.server.banner)); err != nil {
+					return
+				}
+
 				if trace != nil && trace.Authenticated != nil {
 					trace.Authenticated()
 				}
 				t.sess.SetAuthenticated()
-
-				if err := t.sess.Write(aproto.A_CNXN, t.sess.ProtocolVersion(), t.sess.MaxPayloadSize(), []byte(t.server.banner)); err != nil {
-					return
-				}
 			default:
 				if _, err := rand.Read(t.token[:]); err != nil {
 					t.Kick(fmt.Errorf("auth: failed to generate token: %w", err))
@@ -668,14 +671,17 @@ func (t *Transport) serve(ctx context.Context) {
 					return
 				}
 
+				// note: the A_CNXN must be sent first since marking it as
+				// authenticated lets DialADB send A_OPEN packets, which the
+				// client ignores until then
+				if err := t.sess.Write(aproto.A_CNXN, t.sess.ProtocolVersion(), t.sess.MaxPayloadSize(), []byte(t.server.banner)); err != nil {
+					return
+				}
+
 				if trace != nil && trace.Authenticated != nil {
 					trace.Authenticated()
 				}
 				t.sess.SetAuthenticated()
-
-				if err := t.sess.Write(aproto.A_CNXN, t.sess.ProtocolVersion(), t.sess.MaxPayloadSize(), []byte(t.server.banner)); err != nil {
-					return
-				}
 
 			case aproto.AuthRSAPublicKey:
 				raw := stripTrailingNulls(data)
@@ -696,14 +702,17 @@ func (t *Transport) serve(ctx context.Context) {
 					}
 					if auth.verifyInternal(t.adbkeyp) {
 						if authenticator.Auth(auth) {
+							// note: the A_CNXN must be sent first since marking
+							// it as authenticated lets DialADB send A_OPEN
+							// packets, which the client ignores until then
+							if err := t.sess.Write(aproto.A_CNXN, t.sess.ProtocolVersion(), t.sess.MaxPayloadSize(), []byte(t.server.banner)); err != nil {
+								return
+							}
+
 							if trace != nil && trace.Authenticated != nil {
 								trace.Authenticated()
 							}
 							t.sess.SetAuthenticated()
-
-							if err := t.sess.Write(aproto.A_CNXN, t.sess.ProtocolVersion(), t.sess.MaxPayloadSize(), []byte(t.server.banner)); err != nil {
-								return
-							}
 							return
 						}
 					}
@@ -763,14 +772,17 @@ func (t *Transport) serve(ctx context.Context) {
 				return
 			}
 
+			// note: the A_CNXN must be sent first since marking it as
+			// authenticated lets DialADB send A_OPEN packets, which the client
+			// ignores until then
+			if err := t.sess.Write(aproto.A_CNXN, t.sess.ProtocolVersion(), t.sess.MaxPayloadSize(), []byte(t.server.banner)); err != nil {
+				return
+			}
+
 			if trace != nil && trace.Authenticated != nil {
 				trace.Authenticated()
 			}
 			t.sess.SetAuthenticated()
-
-			if err := t.sess.Write(aproto.A_CNXN, t.sess.ProtocolVersion(), t.sess.MaxPayloadSize(), []byte(t.server.banner)); err != nil {
-				return
-			}
 		}
 		return
 	ignore:

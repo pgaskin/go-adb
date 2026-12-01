@@ -87,6 +87,17 @@ func (r *LocalSocket) Handle(pkt Packet) {
 	}
 
 	b := pkt.Payload
+
+	// if not using delayed acks, the peer waits for an ack for every packet
+	// before sending the next one, even if it's empty (stock adb never sends
+	// them, but acks them)
+	if len(b) == 0 {
+		if r.DelayedAck == 0 && !r.eof {
+			r.ack(0)
+		}
+		return
+	}
+
 	for len(b) != 0 {
 		// if delayed ack, wait for any amount of room to be available
 		// if not delayed ack, wait for the buffer to be drained
@@ -319,11 +330,7 @@ func (w *RemoteSocket) Handle(pkt Packet) {
 		w.initLocked()
 
 		w.peerClosed = true
-
-		select {
-		case w.notify <- struct{}{}:
-		default:
-		}
+		w.wakeLocked()
 		return
 	}
 
@@ -351,7 +358,14 @@ func (w *RemoteSocket) Handle(pkt Packet) {
 			return
 		}
 	}
+	w.wakeLocked()
+}
 
+// wakeLocked wakes up a writer waiting for the peer, if any. Since it only
+// wakes up one of them, a writer which is woken up must call it again if there
+// is still something for the other ones to do (i.e., there is still room to
+// write more, or the peer closed the stream).
+func (w *RemoteSocket) wakeLocked() {
 	select {
 	case w.notify <- struct{}{}:
 	default:
@@ -374,6 +388,7 @@ func (w *RemoteSocket) Write(b []byte) (int, error) {
 	for len(b) != 0 {
 		for {
 			if w.peerClosed {
+				w.wakeLocked() // so the other writers see it too
 				return total, io.ErrClosedPipe
 			}
 			if w.DelayedAck != 0 {
@@ -409,8 +424,14 @@ func (w *RemoteSocket) Write(b []byte) (int, error) {
 		}
 		if w.DelayedAck != 0 {
 			w.asb -= int64(n)
+			if w.asb > 0 {
+				w.wakeLocked() // there's still room for the other writers
+			}
 		} else {
 			w.pkt--
+			if w.pkt > 0 {
+				w.wakeLocked()
+			}
 		}
 		b = b[n:]
 
