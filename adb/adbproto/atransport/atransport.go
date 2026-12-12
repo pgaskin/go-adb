@@ -388,6 +388,28 @@ func (t *Transport) serve() {
 			}
 			// the device will send A_CNXN once it accepts our certificate
 
+			// note: unlike with A_AUTH, the device doesn't ask the user to
+			// accept an unknown key (it needs to be paired first, or accepted
+			// over usb), so Unauthorized is never closed. Instead, the device
+			// rejects the certificate, but since this is TLS 1.3, the handshake
+			// still succeeds for us, and we only get the alert the next time we
+			// read. Errors from the read loop aren't preserved, so the
+			// transport is kicked with the generic error, and there's no way to
+			// tell this apart from the device disappearing.
+			//
+			// TODO: figure out a way to make this detectable, maybe by:
+			//
+			//  - having aproto.Session.Serve kick with the conn's read error
+			//    (but this also changes the error for normal disconnects
+			//    unless EOF is left alone, and callers would need to check
+			//    for the tls alert themselves)
+			//  - waiting for the next packet here (it must be the A_CNXN) like
+			//    adb's post-handshake check (which peeks at the next byte),
+			//    and kicking with a specific error if we get a tls alert
+			//    instead
+			//  - closing Unauthorized (or something like it) for the above
+			//    so WaitConnected callers can treat it like the A_AUTH case
+
 		case aproto.A_AUTH: // https://cs.android.com/android/platform/superproject/main/+/main:packages/modules/adb/adb.cpp;l=458-498;drc=61197364367c9e404c7da6900658f1b16c42d0da
 			select {
 			case <-t.Connected():
