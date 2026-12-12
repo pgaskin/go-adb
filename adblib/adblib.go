@@ -5,8 +5,11 @@ import (
 	"cmp"
 	"context"
 	"crypto"
+	"net"
+	"time"
 
 	"github.com/pgaskin/go-adb/adb/adbhost"
+	"github.com/pgaskin/go-adb/adb/adbpair"
 	"github.com/pgaskin/go-adb/adb/adbproto/atransport"
 	"github.com/pgaskin/go-adb/adb/adbtcpip"
 	"github.com/pgaskin/go-adb/adb/adbusb"
@@ -74,6 +77,34 @@ func ConnectUSB(ctx context.Context, serial string, key crypto.Signer) (*atransp
 	return (&adbusb.Dialer{
 		Config: &atransport.Config{Keys: []crypto.Signer{key}},
 	}).Connect(ctx, dev)
+}
+
+// Pair pairs key (or the user's ADB key if key is nil; see
+// [adbhost.LoadUserKey]) with the device waiting to be paired at addr using the
+// pairing code (i.e., `adb pair`), and returns the device's GUID. Afterwards,
+// the device will allow connections with the key over wireless debugging (see
+// [ConnectTCP]) without the user needing to accept it.
+//
+// The address and pairing code are shown on the device when the user selects
+// "Pair device with pairing code" in the wireless debugging settings. Note that
+// the port isn't the same as the one for connecting to the device afterwards,
+// which is shown on the main wireless debugging page.
+//
+// If the pairing code is wrong, the error is usually [adbpair.ErrWrongCode].
+// Connecting to the device times out after 10 seconds, like ADB.
+//
+// For more control (e.g., the name shown on the device), or to find devices
+// with mDNS, use an [adbpair.Client] directly.
+func Pair(ctx context.Context, addr, code string, key crypto.Signer) (guid string, err error) {
+	key, err = userKey(key)
+	if err != nil {
+		return "", err
+	}
+	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return "", err
+	}
+	return (&adbpair.Client{Key: key}).Pair(ctx, conn, code)
 }
 
 func userKey(key crypto.Signer) (crypto.Signer, error) {
