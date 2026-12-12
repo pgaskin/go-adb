@@ -1,4 +1,7 @@
 // Package shellproto2 implements the shell v2 protocol.
+//
+// Unless you're implementing something custom, you probably want to use
+// adblib/adbexec/v2 instead, which wraps this with an os/exec-like wrapper.
 package shellproto2
 
 import (
